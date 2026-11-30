@@ -459,6 +459,8 @@ button{cursor:pointer}
 .pl-row:first-child{border-top:0}
 .pl-row .pl-day{font-family:var(--sans);font-size:12.5px;color:var(--muted)}
 .pl-row .pl-day.unk{color:oklch(0.5 0.16 30)}
+.pl-row .pl-diff{display:inline-flex;align-items:center;gap:4px;margin-left:8px;padding:1px 6px;border-radius:5px;background:var(--late-soft);color:oklch(0.45 0.17 27);font-style:normal;font-weight:600;white-space:nowrap}
+.pl-row .pl-diff svg{width:12px;height:12px;flex:none}
 .pl-row b{justify-self:end;padding:2px 8px;border-radius:6px;background:var(--orange);color:var(--orange-ink);font-weight:600}
 
 /* ---- belépés ---- */

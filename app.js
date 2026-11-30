@@ -147,8 +147,11 @@
     d.now = nowIso();
     S.data = d;
     document.dispatchEvent(new Event('kf:data'));
+    const prev = S.today;
     S.today = d.now.slice(0, 10);
-    if (!S.sel) {
+    // Első betöltéskor, és napváltáskor annál, aki a mai napot nézte, a kijelölés a mai napra (hétre, hónapra) áll;
+    // a máshová lapozott nézet marad.
+    if (!S.sel || (prev && prev !== S.today && S.sel === prev)) {
       S.sel = S.today;
       S.week = mondayOf(S.today);
       S.month = S.today.slice(0, 7);
@@ -453,11 +456,13 @@
     all().forEach(c => { PREV_P[c.id] = phase(c).p; });
   }
 
-  async function fetchAll(table, order) {
+  // A lapozás (range = LIMIT/OFFSET) csak egyedi kulcsú rendezéssel determinisztikus, különben sor ismétlődhet vagy kimaradhat.
+  async function fetchAll(table, order, key = 'id') {
     const out = [];
     for (let from = 0; ; from += 1000) {
       let q = sb.from(table).select('*').range(from, from + 999);
-      if (order) q = q.order(order, { ascending: true });
+      if (order && order !== key) q = q.order(order, { ascending: true });
+      q = q.order(key, { ascending: true });
       const { data, error } = await q;
       if (error) throw error;
       out.push(...data);
@@ -471,7 +476,7 @@
     const tick = p => Promise.resolve(p).then(v => { bootProgress(0.25 + 0.6 * (++done / 10)); return v; });
     const [msgs, man, arr, sync, cfg, mem, sto, pho, glr, gls] = await Promise.all([
       fetchAll('messages', 'received'),
-      fetchAll('manual'),
+      fetchAll('manual', null, 'container'),
       fetchAll('arrivals', 'received'),
       sb.from('sync_status').select('*').eq('id', 1).maybeSingle(),
       sb.from('app_settings').select('*').eq('id', 1).maybeSingle(),
@@ -858,9 +863,11 @@
   // ---------- adatlekérdezés ----------
   const all = () => Object.values(S.data ? S.data.containers : {});
   // Érkezési sorrend: a megérkezett konténer a tényleges érkezés, a többi az ETA ideje szerint; az ETA nélküliek a nap végén.
+  // Az ETA csak akkor érvényes, ha a konténer jelenlegi napjára szól (eta_stale: a pre-alert azóta másik napra tette).
+  const etaLive = c => !!(c.eta_time && !c.eta_stale);
   const arrKey = c => {
     if (c.arrived) return c.arrived_at || `${c.day}T00:00:00`;
-    return c.eta_time ? `${c.day}T${c.eta_time}:00` : '9999';
+    return etaLive(c) ? `${c.day}T${c.eta_time}:00` : '9999';
   };
   const byArrival = (a, b) => {
     const ka = arrKey(a), kb = arrKey(b);
@@ -903,6 +910,19 @@
     if (el) el.focus({ preventScroll: true });
   }
 
+  // Helyben frissítéskor a belső görgethető sávok (heti sáv, táblázat, listák) görgetése megmarad, nem ugrik vissza.
+  const SCROLLERS = '.yard-scroll, .tbl-scroll, .side-list, .band-body';
+  function scrollSnap(v) {
+    const out = [];
+    v.querySelectorAll(SCROLLERS).forEach((el, i) => { if (el.scrollLeft || el.scrollTop) out.push([i, el.scrollLeft, el.scrollTop]); });
+    return out;
+  }
+  function scrollRestore(v, snap) {
+    if (!snap.length) return;
+    const els = v.querySelectorAll(SCROLLERS);
+    snap.forEach(([i, x, y]) => { const el = els[i]; if (el) { el.scrollLeft = x; el.scrollTop = y; } });
+  }
+
   function render(enter) {
     if (!S.data) return;
     renderTabs();
@@ -911,8 +931,10 @@
     const v = $('#view');
     const fk = focusKey();
     const ysnap = enter ? null : yardSnap();
+    const ssnap = enter ? [] : scrollSnap(v);
     v.className = enter ? enter.split(' ').map(z => `ev-${z}`).join(' ') : '';
     v.innerHTML = S.view === 'week' ? weekView() : S.view === 'month' ? monthView() : statsView();
+    scrollRestore(v, ssnap);
     refocus(fk);
     if (ysnap) yardAnim(ysnap);
     if (S.view === 'month') placeCalInd(false);
@@ -1248,7 +1270,7 @@
       const stored = at('stored');
       const ph = phase(c), late = lateInfo(c);
       const stKey = late ? 'late' : ph.grp;
-      const dev = c.arrived_at && eta ? Math.round(minutesBetween(eta, c.arrived_at)) : null;
+      const dev = c.arrived_at && eta && !c.eta_stale ? Math.round(minutesBetween(eta, c.arrived_at)) : null;
       const npdd = pddOf(c).length;
       const v = {
         date: C(ser(c.day), F.date), dow: C(DOW[dowIdx(c.day)], F.txt), id: C(c.id, F.mono), prio: C(isPrio(c) ? 'igen' : null, F.flag), fwd: C(c.fwd || null, F.txt),
@@ -1629,25 +1651,30 @@
     return all().filter(c => c.state === 'active' && c.day >= lo && c.day <= hi && ON_YARD.includes(phaseKey(c)) && (!site || siteOf(c) === site));
   };
   // Rámpa → konténer (exceptId: ez a konténer ne számítson foglaltnak). Rámpája csak az MG1-nek van.
+  // Ha egy rámpát kettő is megkapott (szinte egyidejű húzás, visszavonás), azé, aki előbb kapta; a többi ütközik.
+  const rampFirst = (a, b) => ((a.ramp_set || '~') !== (b.ramp_set || '~') ? (a.ramp_set || '~') < (b.ramp_set || '~') : a.id < b.id);
   function rampMap(exceptId) {
     const m = {};
-    yardList('MG1').forEach(c => { if (c.ramp && c.id !== exceptId && !m[c.ramp]) m[c.ramp] = c; });
+    yardList('MG1').forEach(c => { if (c.ramp && c.id !== exceptId && (!m[c.ramp] || rampFirst(c, m[c.ramp]))) m[c.ramp] = c; });
     return m;
   }
+  const rampClash = (c, m = rampMap()) => !!(c.ramp && siteOf(c) === 'MG1' && m[c.ramp] && m[c.ramp] !== c);
   const onRamp = c => !!(c.ramp && c.state === 'active' && siteOf(c) === 'MG1' && ON_YARD.includes(phaseKey(c)));
   // Rámpát az MG1-be menő nyitható konténer kap; ha a „nyitjuk” levél rámpa nélkül jön, akkor is (és sürgősen) kell neki.
   const canPick = c => !!c && c.state === 'active' && siteOf(c) === 'MG1' && ['approved', 'opened', 'unpack'].includes(phaseKey(c));
-  const needsRamp = c => canPick(c) && !c.ramp;
+  const needsRamp = c => canPick(c) && (!c.ramp || rampClash(c));
   const openNoRamp = c => !!c && c.state === 'active' && siteOf(c) === 'MG1' && !c.ramp && ['opened', 'unpack'].includes(phaseKey(c));
   // Raktár választható, amíg a konténer az udvaron van (megérkezett, de még nincs elengedve vagy betárolva).
   const canSite = c => !!c && c.state === 'active' && ON_YARD.includes(phaseKey(c));
   // MG3: a parkolóban a még nem nyithatók, a kirakodóban a nyithatók és a nyitás / bontás alattiak.
   const inMg3Dock = c => siteOf(c) === 'MG3' && MG3_DOCK.includes(phaseKey(c));
-  // Parkoló sorrendje: rámpa nélkül nyitott elöl, utána a nyithatók (régebbi elöl), végül a nyitásra várók.
+  // Parkoló sorrendje: a foglalt rámpára kiosztott (ütköző) és a rámpa nélkül nyitott elöl, utána a nyithatók
+  // (régebbi elöl), végül a nyitásra várók.
   function parkList(site = 'MG1') {
     if (site === 'MG3') return yardList('MG3').filter(c => !inMg3Dock(c)).sort((a, b) => (isPrio(b) - isPrio(a)) || (phaseSince(a) < phaseSince(b) ? -1 : 1));
-    const rank = c => (openNoRamp(c) ? 0 : phaseKey(c) === 'approved' ? 1 : 2);
-    return yardList('MG1').filter(c => !c.ramp).sort((a, b) => rank(a) - rank(b) || (isPrio(b) - isPrio(a)) || (phaseSince(a) < phaseSince(b) ? -1 : 1));
+    const m = rampMap();
+    const rank = c => (rampClash(c, m) ? -1 : openNoRamp(c) ? 0 : phaseKey(c) === 'approved' ? 1 : 2);
+    return yardList('MG1').filter(c => !c.ramp || rampClash(c, m)).sort((a, b) => rank(a) - rank(b) || (isPrio(b) - isPrio(a)) || (phaseSince(a) < phaseSince(b) ? -1 : 1));
   }
   // MG3 kirakodó sora: a nyithatóvá válás sorrendjében.
   const mg3Dock = () => yardList('MG3').filter(inMg3Dock).sort((a, b) => ((a.stages.approved || {}).at || '') < ((b.stages.approved || {}).at || '') ? -1 : 1);
@@ -1666,7 +1693,7 @@
   function lateInfo(c) {
     if (!c || c.state !== 'active' || c.arrived) return null;
     const today = iso(new Date());
-    if (c.eta_time) {
+    if (etaLive(c)) {
       const t = new Date(`${c.eta_date || c.date}T${c.eta_time}:00`);
       const min = (Date.now() - t.getTime()) / 60000;
       return min > LATE_MIN ? { min, label: `Késik ${fmtDur(min)}` } : null;
@@ -1839,7 +1866,7 @@
     const days = [...new Set(past.map(c => c.date))];
     const perDay = days.length ? past.length / days.length : 0;
 
-    const devs = past.filter(c => c.eta_time && c.arrived_at).map(c => minutesBetween(`${c.eta_date || c.date}T${c.eta_time}:00`, c.arrived_at));
+    const devs = past.filter(c => etaLive(c) && c.arrived_at).map(c => minutesBetween(`${c.eta_date || c.date}T${c.eta_time}:00`, c.arrived_at));
     const early = devs.filter(d => d < -LATE_MIN).length, ok = devs.filter(d => Math.abs(d) <= LATE_MIN).length, lateN = devs.filter(d => d > LATE_MIN).length;
 
     const kpi = (title, l, sub, i) => {
@@ -2136,7 +2163,7 @@
             <span class="cc-w"><b>${fmtDec((c.kg || 0) / 1000, 1, 1)}</b><small>t</small></span>${isPrio(c) ? `<span class="prio-tag">${IC.prio}Prioritás</span>` : ''}
             <span class="ph ph-${late ? 'late' : `${ph.grp} phk-${ph.key}`}">${esc(late ? late.label : ph.label)}</span>
           </span>
-          <span class="cc-sub">${fmtInt(c.ctns)} colli · ${c.pdd.length} PDD${onRamp(c) ? `<span class="ramp-chip">Rámpa ${c.ramp}</span>` : ''}${canSite(c) && siteOf(c) === 'MG3' ? '<span class="site-chip">MG3</span>' : ''}${carryTag(c, d) ? `<span class="carry-tag" title="${esc(`Tervezve: ${DOW[dowIdx(c.day)]}, ${short(c.day)}${c.eta_time ? ` ${c.eta_time}` : ''}`)}">${esc(carryTag(c, d))}</span>` : ''}</span>
+          <span class="cc-sub">${fmtInt(c.ctns)} colli · ${c.pdd.length} PDD${onRamp(c) && !rampClash(c) ? `<span class="ramp-chip">Rámpa ${c.ramp}</span>` : ''}${canSite(c) && siteOf(c) === 'MG3' ? '<span class="site-chip">MG3</span>' : ''}${carryTag(c, d) ? `<span class="carry-tag" title="${esc(`Tervezve: ${DOW[dowIdx(c.day)]}, ${short(c.day)}${c.eta_time ? ` ${c.eta_time}` : ''}`)}">${esc(carryTag(c, d))}</span>` : ''}</span>
           <span class="cc-at ${at.k}"><small>${at.t}</small><b>${esc(at.v)}</b></span>
         </button>${go}
         </div>`;
@@ -2313,8 +2340,8 @@
       const rmp = siteOf(c) === 'MG3' ? 'MG3' : c.ramp && (onRamp(c) || endTs) ? `R${c.ramp}` : '';
       return { c, k, segs, live, tail: [rmp, tail].filter(Boolean).join(' · ') };
     });
-    const etas = list.filter(c => phaseKey(c) === 'plan' && c.eta_time);
-    const noEta = list.filter(c => !c.eta_time && !c.arrived);
+    const etas = list.filter(c => phaseKey(c) === 'plan' && etaLive(c));
+    const noEta = list.filter(c => !etaLive(c) && !c.arrived);
     // Időtengely: 6–20 óra, ha az adat kilóg, kitágul (egész órára).
     const ms = [];
     cts.forEach(x => x.segs.forEach(g => ms.push(mOf(g.a), mOf(g.b))));
@@ -2341,7 +2368,7 @@
         const ct = carryTag(x.c, d);
         const lb = `<span class="ln-lb${ct ? ' carry' : ''}"${ct ? ` title="${esc(ct)}"` : ''}>${esc(x.c.id)}</span>`;
         if (x.segs.length) return `<div class="ln-row">${lb}<div class="ln-trk">${bar(x.c.id, x.segs, `${x.live ? 'live' : ''}${openNoRamp(x.c) ? ' flag' : ''}`, x.tail)}</div></div>`;
-        return `<div class="ln-row">${lb}<div class="ln-trk">${x.c.eta_time ? etaMark(x.c) : '<span class="ln-note">ETA nincs</span>'}</div></div>`;
+        return `<div class="ln-row">${lb}<div class="ln-trk">${etaLive(x.c) ? etaMark(x.c) : `<span class="ln-note">${x.c.eta_time ? 'ETA korábbi napra' : 'ETA nincs'}</span>`}</div></div>`;
       }).join('');
     }
     const byRamp = {};
@@ -2456,9 +2483,9 @@
   }
   // Parkolóhely: a konténer, a fázisa, a várakozás; az MG1-ben rámpagomb (ha nyitható), és áthelyezés a másik raktárba.
   function slotHtml(c, drag) {
-    const k = phaseKey(c), w = waitMin(c), flag = openNoRamp(c), site = siteOf(c);
+    const k = phaseKey(c), w = waitMin(c), clash = rampClash(c), flag = openNoRamp(c) || clash, site = siteOf(c);
     const other = site === 'MG1' ? 'MG3' : 'MG1';
-    const lab = flag ? `${PHASE[k][0]}, nincs rámpa` : PHASE[k][0];
+    const lab = clash ? `${c.ramp}. rámpa foglalt` : flag ? `${PHASE[k][0]}, nincs rámpa` : PHASE[k][0];
     const tip = site === 'MG1' && !needsRamp(c) ? ' title="Rámpát a nyitható levél után lehet választani"' : '';
     const pr = isPrio(c);
     return `<div class="slot" data-slot="${esc(c.id)}">
@@ -2471,7 +2498,7 @@
   }
 
   function gateHtml() {
-    const today = onDay(S.today).filter(c => phaseKey(c) === 'plan' && c.eta_time).sort((a, b) => (a.eta_time < b.eta_time ? -1 : 1));
+    const today = onDay(S.today).filter(c => phaseKey(c) === 'plan' && etaLive(c)).sort((a, b) => (a.eta_time < b.eta_time ? -1 : 1));
     const gate = today.slice(0, 3).map(c => {
       const d = minutesBetween(nowIso(), `${S.today}T${c.eta_time}:00`);
       const late = lateInfo(c);
@@ -2758,7 +2785,7 @@
   }
 
   // Raktár mentése visszavonhatóan (MG1 = üres). Az MG3-ba küldött konténer elveszti az MG1-es rámpáját.
-  // Ha az adatbázisban még nincs „site” oszlop, erről szól (a migráció a supabase/migrations mappában van).
+  // A hiba részletei a konzolra mennek (pl. hiányzó „site” oszlop: app/web/supabase/migrations/20261105120000_manual_site.sql).
   async function setSite(id, v) {
     const c = S.data.containers[id];
     if (!c || !SITES.includes(v) || siteOf(c) === v) return false;
@@ -2769,8 +2796,7 @@
     const { data, error } = await sb.from('manual').upsert(row, { onConflict: 'container' }).select().single();
     if (error || !data) {
       console.error(error);
-      if (error && /site/i.test(`${error.message || ''} ${error.details || ''}`)) toast('A raktár mentéséhez frissíteni kell az adatbázist', { sub: 'Supabase SQL Editorban: supabase/migrations/20261105120000_manual_site.sql', warn: true, ms: 14000 });
-      else toast('A mentés nem sikerült');
+      toast('A raktár mentése nem sikerült');
       return false;
     }
     MAN[data.container] = normMan(data);
@@ -2797,14 +2823,16 @@
     if (!canPick(c)) { toast('Rámpát a nyitható levél után lehet választani'); return; }
     const m = rampMap(c.id);
     const n = yardN(m);
-    const free = Array.from({ length: n }, (_, i) => i + 1).filter(r => rampOk(r) && !m[r] && !glBlocks(r) && r !== c.ramp);
+    const clash = c.ramp && m[c.ramp] && rampClash(c) ? m[c.ramp] : null;
+    const cur = clash ? null : c.ramp;
+    const free = Array.from({ length: n }, (_, i) => i + 1).filter(r => rampOk(r) && !m[r] && !glBlocks(r) && r !== cur);
     PICK = { id: c.id, r: free[0] || null };
     const k = phaseKey(c);
     $('#rpick-title').textContent = `${c.id} rámpára`;
-    $('#rpick-sub').textContent = c.ramp ? `Most a ${c.ramp}. rámpán áll. ${PHASE[k][0]}.` : openNoRamp(c) ? `${PHASE[k][0]}, de nincs rámpája.` : `${PHASE[k][0]}, ${fmtDur(waitMin(c))} óta a parkolóban.`;
+    $('#rpick-sub').textContent = clash ? `A ${c.ramp}. rámpa foglalt: ${clash.id}.` : c.ramp ? `Most a ${c.ramp}. rámpán áll. ${PHASE[k][0]}.` : openNoRamp(c) ? `${PHASE[k][0]}, de nincs rámpája.` : `${PHASE[k][0]}, ${fmtDur(waitMin(c))} óta a parkolóban.`;
     $('#rpick-grid').innerHTML = Array.from({ length: n }, (_, i) => {
       const r = i + 1, o = m[r];
-      if (r === c.ramp) return `<span class="rp-b cur" aria-disabled="true"><b>${r}</b><small>jelenlegi</small></span>`;
+      if (r === cur) return `<span class="rp-b cur" aria-disabled="true"><b>${r}</b><small>jelenlegi</small></span>`;
       if (o) return `<span class="rp-b busy" aria-disabled="true" title="${esc(o.id)}"><b>${r}</b><small>${esc(o.id.slice(0, 4))}</small></span>`;
       if (glBlocks(r)) return `<span class="rp-b busy" aria-disabled="true" title="${esc(`Glabs: ${glPlates(glAt(r))}`)}"><b>${r}</b><small>kamion</small></span>`;
       if (!rampOk(r)) return `<span class="rp-b off" aria-disabled="true" title="${esc(`Ide nem tud kamion állni (${RAMP_OFF[r] || 'nincs ilyen rámpa'})`)}"><b>${r}</b><small>${RAMP_OFF[r] === 'Joloda' ? 'Joloda' : 'nem lehet'}</small></span>`;
@@ -2857,7 +2885,15 @@
     if (!ok) return false;
     toast(r ? (from ? `${id}: áthelyezve a ${r}. rámpára` : `${id}: ${r}. rámpa`) : `${id}: vissza a parkolóba`, {
       sub: r ? (['opened', 'unpack'].includes(phaseKey(c)) ? 'A nyitás már folyamatban van.' : 'A „nyitjuk” levélig itt vár.') : `A ${from}. rámpa felszabadult.`,
-      undo: () => upsertManual({ container: id, ...prev })
+      undo: async () => {
+        // A régi rámpát közben más is megkaphatta: akkor a parkolóba kerül, nem ütközik.
+        const o = prev.ramp && (rampMap(id)[prev.ramp] || glBlocks(prev.ramp));
+        if (!o) return upsertManual({ container: id, ...prev });
+        if (await upsertManual({ container: id, ramp: null, ramp_set: null })) {
+          toast(`A ${prev.ramp}. rámpa közben foglalt lett`, { sub: `${id} a parkolóba került.`, warn: true });
+        }
+        return false;
+      }
     });
     return true;
   }
@@ -3238,8 +3274,21 @@
   // az első fuvarlevél előtt áll, a fuvarlevél az előtte lévő konténeré, különben az utána következőé (a fuvarlevél
   // „sorában”). Az összevont konténer-cella csak az első sorban áll: a konténer a következőig érvényes.
   // A fuvarlevél után álló első egész szám a darab, az első tizedes szám a súly.
+  // Szám: „1234”, „4156,98”, „8856.6”, ezreselválasztóval „8,856.6”, „4.156,98”, „1,234,567”. Ha pont és vessző is van,
+  // az utolsó a tizedesjel; egyféle jel többször: ezreselválasztó; egyszer: tizedesjel.
+  const WB_NUM = /^\d+(?:[.,]\d+)*$/;
+  function wbNum(t) {
+    const last = Math.max(t.lastIndexOf('.'), t.lastIndexOf(','));
+    if (last < 0) return { v: +t, dec: false };
+    const seps = t.replace(/\d/g, '');
+    const mixed = seps.includes('.') && seps.includes(',');
+    if (!mixed && seps.length > 1) return { v: +t.replace(/[.,]/g, ''), dec: false };
+    return { v: +`${t.slice(0, last).replace(/[.,]/g, '')}.${t.slice(last + 1)}`, dec: true };
+  }
   function parseWaybills(text) {
-    const toks = String(text || '').replace(/([A-Za-z]{4})[ \u00a0](\d{7})(?!\d)/g, '$1$2')
+    // A szám belsejében álló NBSP / keskeny NBSP ezreselválasztó (magyar Excel: „4 156,98”), a sima szóköz cellahatár marad.
+    const toks = String(text || '').replace(/(\d)[\u00a0\u202f](?=\d{3}(?!\d))/g, '$1')
+      .replace(/([A-Za-z]{4})[ \u00a0](\d{7})(?!\d)/g, '$1$2')
       .split(/[\s\u00a0|;]+/).map(t => t.replace(/^[^\w]+|[^\w.,]+$|[.,]+$/g, '')).filter(Boolean);
     const isWb = t => /^[A-Za-z0-9]{1,6}TM\d{9,15}$/.test(t);
     const isCt = t => /^[A-Z]{4}\d{7}$/.test(t.toUpperCase()) && !isWb(t);
@@ -3258,12 +3307,12 @@
       if (!cur) continue;
       // Csak a következő konténerszámig (konténer-előre sorrendnél az már a következő sor).
       const k = ctFirst ? seg.findIndex(isCt) : -1;
-      const nums = (k >= 0 ? seg.slice(0, k) : seg).filter(t => !isCt(t) && /^\d+(?:[.,]\d+)?$/.test(t));
-      const dec = nums.find(n => /[.,]/.test(n));
-      const ints = nums.filter(n => !/[.,]/.test(n));
+      const nums = (k >= 0 ? seg.slice(0, k) : seg).filter(t => !isCt(t) && WB_NUM.test(t)).map(wbNum);
+      const dec = nums.find(n => n.dec);
+      const ints = nums.filter(n => !n.dec);
       const list = by[cur] = by[cur] || [];
       if (!list.some(p => p.no.toUpperCase() === toks[i].toUpperCase())) {
-        list.push({ no: toks[i], ctns: ints.length ? +ints[0] : 0, kg: dec ? +dec.replace(',', '.') : ints.length > 1 ? +ints[1] : 0 });
+        list.push({ no: toks[i], ctns: ints.length ? ints[0].v : 0, kg: dec ? dec.v : ints.length > 1 ? ints[1].v : 0 });
       }
     }
     return Object.entries(by).map(([container, pdd]) => ({ container, pdd }));
@@ -3283,9 +3332,9 @@
       const n = it.pdd.reduce((t, p) => t + p.ctns, 0);
       const kg = it.pdd.reduce((t, p) => t + p.kg, 0);
       // Ellenőrzés: a levélben kapott darabszámmal egyezik-e.
-      const diff = on && c.ctns && n && Math.abs(c.ctns - n) > 0 ? ` · levélben ${fmtInt(c.ctns)}` : '';
+      const diff = on && c.ctns && n && Math.abs(c.ctns - n) > 0 ? `levélben ${fmtInt(c.ctns)} colli` : '';
       return `<div class="pl-row"><span>${esc(it.container)}<small class="wb-nos">${it.pdd.map(p => esc(p.no)).join('<br>')}</small></span>`
-        + `<span class="pl-day ${on ? '' : 'unk'}">${on ? esc(`${DOW[dowIdx(c.day)]}, ${short(c.day)}`) : 'nincs a tervben'}${esc(diff)}</span>`
+        + `<span class="pl-day ${on ? '' : 'unk'}">${on ? esc(`${DOW[dowIdx(c.day)]}, ${short(c.day)}`) : 'nincs a tervben'}${diff ? `<em class="pl-diff">${IC.warn}${esc(diff)}</em>` : ''}</span>`
         + `<b>${it.pdd.length} db · ${fmtInt(n)} colli · ${esc(fmtT(kg))}</b></div>`;
     }).join('');
   }
@@ -3296,7 +3345,7 @@
     const { data, error } = await sb.from('manual').upsert(rows, { onConflict: 'container' }).select();
     if (error) {
       console.error(error);
-      toast(/pdd/.test(error.message || '') ? 'Hiányzik a pdd oszlop: futtasd a 20261112150000_manual_pdd.sql fájlt' : 'A mentés nem sikerült');
+      toast('A fuvarlevelek mentése nem sikerült');
       return;
     }
     data.forEach(r => { MAN[r.container] = normMan(r); });
@@ -4918,15 +4967,28 @@
     if (Date.now() - lastRefresh > 60000) refreshData();
   });
 
+  let tickDefer = 0;
   setInterval(() => {
     if (!S.data) return;
     window.KF.reload();
     pullSync();
     if (editing() || S.drawer) return;
     const t = iso(new Date());
-    if (t !== S.today) { rebuild(); render(); return; }
-    if (S.view === 'week' && (S.sel === S.today || S.band === 'yard')) render();
-    else renderSync();
+    if (t !== S.today) {
+      rebuild();
+      tickDefer = 0;
+      render();
+      return;
+    }
+    if (S.view === 'week' && (S.sel === S.today || S.band === 'yard')) {
+      // Amíg a mutató a nézeten van vagy szöveg van kijelölve, a teljes újrarajzolás vár (legfeljebb 5 percig),
+      // hogy ne szakítsa meg a hovert és a kijelölést.
+      const sel = window.getSelection && window.getSelection();
+      const busy = $('#view').matches(':hover') || (sel && !sel.isCollapsed && sel.anchorNode && $('#view').contains(sel.anchorNode));
+      if (busy && tickDefer < 4) { tickDefer++; renderSync(); return; }
+      tickDefer = 0;
+      render();
+    } else renderSync();
   }, 60000);
 
   sb.auth.onAuthStateChange(ev => {

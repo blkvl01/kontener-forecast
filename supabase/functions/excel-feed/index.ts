@@ -75,11 +75,13 @@ const toLocal = (ts: unknown) => {
   const d = new Date(ts as string);
   return isNaN(d.getTime()) ? '' : fmt.format(d).replace(' ', 'T');
 };
-async function fetchAll(table: string, order?: string) {
+// A lapozás (range = LIMIT/OFFSET) csak egyedi kulcsú rendezéssel determinisztikus, különben sor ismétlődhet vagy kimaradhat.
+async function fetchAll(table: string, order?: string | null, key = 'id') {
   const out: Record<string, unknown>[] = [];
   for (let from = 0; ; from += 1000) {
     let q = db.from(table).select('*').range(from, from + 999);
-    if (order) q = q.order(order, { ascending: true });
+    if (order && order !== key) q = q.order(order, { ascending: true });
+    q = q.order(key, { ascending: true });
     const { data, error } = await q;
     if (error) throw error;
     out.push(...data);
@@ -91,7 +93,7 @@ async function derive() {
   (globalThis as any).window = globalThis;
   if (!(globalThis as any).KFDerive) await import('./derive.js');
   const [msgs, man, arr, sto, cfg] = await Promise.all([
-    fetchAll('messages', 'received'), fetchAll('manual'), fetchAll('arrivals', 'received'), fetchAll('storage_events', 'stored_at'),
+    fetchAll('messages', 'received'), fetchAll('manual', null, 'container'), fetchAll('arrivals', 'received'), fetchAll('storage_events', 'stored_at'),
     db.from('app_settings').select('priority').eq('id', 1).maybeSingle()
   ]);
   const M = msgs.map(r => ({ ...r, received: toLocal(r.received) }));

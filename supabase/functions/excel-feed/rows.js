@@ -35,16 +35,18 @@ function phaseKey(c, now) {
   if (st.approved) return 'approved';
   return c.arrived ? 'request' : 'plan';
 }
+// Az ETA csak akkor érvényes, ha a konténer jelenlegi napjára szól (eta_stale: a pre-alert azóta másik napra tette).
+const etaLive = c => !!(c.eta_time && !c.eta_stale);
 function lateInfo(c, now) {
   if (!c || c.state !== 'active' || c.arrived) return null;
-  if (c.eta_time) {
+  if (etaLive(c)) {
     const min = minutesBetween(`${c.eta_date || c.date}T${c.eta_time}:00`, now);
     return min > LATE_MIN ? { label: `Késik ${fmtDur(min)}` } : null;
   }
   if (c.date && c.date < now.slice(0, 10)) return { label: 'Nem érkezett meg' };
   return null;
 }
-const arrKey = c => (c.arrived ? c.arrived_at || `${c.day}T00:00:00` : c.eta_time ? `${c.day}T${c.eta_time}:00` : '9999');
+const arrKey = c => (c.arrived ? c.arrived_at || `${c.day}T00:00:00` : etaLive(c) ? `${c.day}T${c.eta_time}:00` : '9999');
 const byArrival = (a, b) => { const x = arrKey(a), y = arrKey(b); return x !== y ? (x < y ? -1 : 1) : a.id < b.id ? -1 : 1; };
 
 export const CONTAINER_COLS = [
@@ -84,7 +86,7 @@ export function dayRows(data, from, now, prio = [], to = from) {
       date: c.day, dow: DOW[dowIdx(c.day)], id: c.id, prio: prio.includes(c.id) && k !== 'stored' ? 'igen' : '', fwd: c.fwd || '',
       plate: c.plate ? plateFmt(c.plate) : '', t1: c.t1 || '', phone: c.phone || '', npdd: ps.length, ctns: c.ctns || 0, kg: Math.round(c.kg || 0),
       state: label, ramp: c.ramp || '', seen: c.first_seen || '', truck: (truck && truck.at) || '', eta, arr: c.arrived_at || '',
-      dev: c.arrived_at && eta ? Math.round(minutesBetween(eta, c.arrived_at)) : '',
+      dev: c.arrived_at && eta && !c.eta_stale ? Math.round(minutesBetween(eta, c.arrived_at)) : '',
       req: at('request'), appr: at('approved'), open: at('opened'), rel: at('released'),
       sto1: (c.storage && c.storage.first) || '', sto: stored,
       d1: mins(at('request'), at('approved')), d2: mins(at('approved'), at('opened')), d3: mins(at('opened'), stored),
