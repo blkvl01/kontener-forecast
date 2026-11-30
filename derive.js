@@ -20,7 +20,14 @@ window.KFDerive = function derive(messages, manual, arrivals, stored) {
   const forecastDates = new Set();
   const mails = messages.filter(m => m.kind !== 'quoted');
   const dkey = m => (m.dates || []).join(',');
-  const dup = q => mails.some(m => dkey(m) === dkey(q) && Math.abs(new Date(m.received) - new Date(q.received)) < 180000);
+  // Az idézett változat másolat, ha egy meglévő levélnek ugyanaz a dátumkulcsa és vagy 3 percen belül van, vagy ugyanaz
+  // a konténerlistája. Az utóbbi az időtől független: az angol idézett fejléc zóna nélküli, az ideje órákkal elcsúszhat.
+  const ckey = m => (m.containers || []).map(c => String((c && c.id) || '').toUpperCase()).filter(Boolean).sort().join(',');
+  const mailCkey = new Map(mails.map(m => [m, ckey(m)]));
+  const dup = q => {
+    const dq = dkey(q), cq = ckey(q);
+    return mails.some(m => dkey(m) === dq && (Math.abs(new Date(m.received) - new Date(q.received)) < 180000 || (cq && mailCkey.get(m) === cq)));
+  };
   const used = messages.filter(m => m.kind !== 'quoted' || !dup(m));
   const sorted = used.sort((a, b) => (a.received < b.received ? -1 : a.received > b.received ? 1 : 0));
   const mailEta = {};

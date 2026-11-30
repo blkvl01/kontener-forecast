@@ -457,10 +457,12 @@
   }
 
   // A lapozás (range = LIMIT/OFFSET) csak egyedi kulcsú rendezéssel determinisztikus, különben sor ismétlődhet vagy kimaradhat.
-  async function fetchAll(table, order, key = 'id') {
+  // since: [oszlop, ISO idő] – csak az ennél később írt sorok.
+  async function fetchAll(table, order, key = 'id', since = null) {
     const out = [];
     for (let from = 0; ; from += 1000) {
       let q = sb.from(table).select('*').range(from, from + 999);
+      if (since) q = q.gt(since[0], since[1]);
       if (order && order !== key) q = q.order(order, { ascending: true });
       q = q.order(key, { ascending: true });
       const { data, error } = await q;
@@ -496,8 +498,80 @@
     MAN = Object.fromEntries(man.map(r => [r.container, normMan(r)]));
     ARR = arr.map(normArr);
     SYNC = sync.data || null;
+    MARK = {};
+    markRows('messages', msgs); markRows('manual', man); markRows('arrivals', arr); markRows('storage_events', sto);
     rebuild();
     render(enter);
+  }
+
+  // Periodikus frissítés különbözettel: csak a legutóbbi lekérés óta írt sorok jönnek le, kis átfedéssel, és azonosító
+  // szerint fésülődnek be, ahogy a realtime-ágban. Az időbélyeget a szerver írja: uploaded_at a beszúráskor (default now()),
+  // manual.updated_at minden írásnál (trigger). Törlést, és időbélyeg-váltás nélküli helyben módosítást a különbözet nem lát:
+  // azt a realtime és a teljes betöltés hozza (induláskor, újracsatlakozáskor, Frissítés gombra).
+  // A kis táblák (app_settings, members, photos, glabs_ramps) egészben jönnek le; a sync_status és a glabs_status percenként külön.
+  const DELTA_COL = { messages: 'uploaded_at', manual: 'updated_at', arrivals: 'uploaded_at', storage_events: 'uploaded_at' };
+  const DELTA_OVERLAP = 2 * 60000;
+  let MARK = {};
+  function markRows(table, rows) {
+    const col = DELTA_COL[table];
+    for (const r of rows) { const t = Date.parse(r[col]); if (t && !(MARK[table] >= t)) MARK[table] = t; }
+  }
+  const fetchSince = (table, order, key) => fetchAll(table, order, key,
+    MARK[table] ? [DELTA_COL[table], new Date(MARK[table] - DELTA_OVERLAP).toISOString()] : null);
+
+  async function loadDelta() {
+    const prev = { ...MARK };
+    const [msgs, man, arr, sto, cfg, mem, pho, glr] = await Promise.all([
+      fetchSince('messages', 'received'),
+      fetchSince('manual', null, 'container'),
+      fetchSince('arrivals', 'received'),
+      fetchSince('storage_events', 'stored_at'),
+      sb.from('app_settings').select('*').eq('id', 1).maybeSingle(),
+      sb.from('members').select('email, name'),
+      sb.from('photos').select('*').gt('created_at', new Date(Date.now() - PHOTO_TTL).toISOString()).order('created_at'),
+      sb.from('glabs_ramps').select('*')
+    ]);
+    let changed = false;
+    // Az átfedés miatt újra lejövő, már ismert sor csak akkor számít változásnak, ha az időbélyege újabb az eddigieknél.
+    const fresh = (table, r) => Date.parse(r[DELTA_COL[table]]) > (prev[table] || 0);
+    const merge = (list, rows, norm, table) => {
+      if (!rows.length) return list;
+      const at = new Map(list.map((x, i) => [x.id, i]));
+      for (const r of rows) {
+        const i = at.get(r.id);
+        if (i === undefined) { at.set(r.id, list.length); list.push(norm(r)); changed = true; }
+        else if (fresh(table, r)) { list[i] = norm(r); changed = true; }
+      }
+      return list;
+    };
+    MSGS = merge(MSGS, msgs, normMsg, 'messages');
+    ARR = merge(ARR, arr, normArr, 'arrivals');
+    STO = merge(STO, sto, r => ({ ...r, stored_at: toLocal(r.stored_at) }), 'storage_events');
+    for (const r of man) {
+      if (!MAN[r.container] || fresh('manual', r)) { MAN[r.container] = normMan(r); changed = true; }
+    }
+    markRows('messages', msgs); markRows('manual', man); markRows('arrivals', arr); markRows('storage_events', sto);
+    if (cfg.data) {
+      const p = cfg.data.priority || [];
+      if (JSON.stringify(p) !== JSON.stringify(PRIO)) { PRIO = p; changed = true; }
+    }
+    if (mem.data) {
+      const m = Object.fromEntries(mem.data.map(x => [x.email, x.name || x.email]));
+      if (JSON.stringify(m) !== JSON.stringify(MEMBERS)) { MEMBERS = m; changed = true; }
+    }
+    if (pho.data) {
+      const ids = l => l.map(x => x.id).sort().join(',');
+      if (ids(pho.data) !== ids(PHOTOS)) changed = true;
+      PHOTOS = pho.data;
+    }
+    if (glr.data) {
+      const g = Object.fromEntries(glr.data.map(t => [t.ramp, t]));
+      if ([...new Set([...Object.keys(g), ...Object.keys(GL)])].some(k => glSig(g[k]) !== glSig(GL[k]))) changed = true;
+      GL = g;
+    }
+    if (!changed) { renderSync(); return; }
+    rebuild();
+    render();
   }
 
   let renderTimer = null;
@@ -568,19 +642,27 @@
       })
       .subscribe(status => {
         if (status !== 'SUBSCRIBED') return;
-        // Újracsatlakozás után a kimaradt változások nem érkeznek meg, ezért az adatot újra lekérjük.
-        if (subscribedOnce) refreshData(); else subscribedOnce = true;
+        // Újracsatlakozás után a kimaradt változások (törlés is) nem érkeznek meg, ezért az adat egészben újra lejön.
+        // Ha most nem futhat (szerkesztés, nyitott adatlap), a következő periodikus kör pótolja.
+        if (subscribedOnce) { needFull = true; refreshData(); } else subscribedOnce = true;
       });
   }
 
-  // A realtime csatorna altatás vagy hálózatváltás után hézagot hagyhat, ezért az adat időnként újra lekérődik is.
-  let subscribedOnce = false, refreshing = false, lastRefresh = Date.now();
+  // A realtime csatorna altatás vagy hálózatváltás után hézagot hagyhat, ezért az adat időnként újra lekérődik is:
+  // periodikusan csak a különbözet, újracsatlakozás után egészben.
+  let subscribedOnce = false, refreshing = false, needFull = false, lastRefresh = Date.now();
   async function refreshData() {
     if (!S.data || refreshing) return;
     if (editing() || S.drawer || (window.KFTour && window.KFTour.active)) return;
     refreshing = true;
-    try { await loadAll(); lastRefresh = Date.now(); } catch (_) { /* hálózati hiba: később újra */ }
+    const full = needFull;
+    try {
+      await (full ? loadAll() : loadDelta());
+      if (full) needFull = false;
+      lastRefresh = Date.now();
+    } catch (_) { /* hálózati hiba: később újra */ }
     refreshing = false;
+    if (needFull && !full) refreshData();
   }
   setInterval(() => { if (!document.hidden && Date.now() - lastRefresh > 4.5 * 60000) refreshData(); }, 60000);
   // A Glabs lekérés állapota nincs a Realtime-on (30 mp-enként íródik, ez a keretet enné): percenként lekérjük.
