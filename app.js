@@ -747,7 +747,11 @@
     });
     let out = {};
     try { out = await res.json(); } catch (_) { /* üres válasz */ }
-    if (!res.ok) throw new Error(out.error || 'A kérés nem sikerült.');
+    if (!res.ok) {
+      const err = new Error(out.error || 'A kérés nem sikerült.');
+      err.status = res.status;
+      throw err;
+    }
     return out;
   }
 
@@ -913,18 +917,28 @@
     try {
       const key = (location.hash.match(/[#&]k=([\w-]{20,})/) || [])[1];
       if (key) {
-        history.replaceState(null, '', location.pathname + location.search);
+        // A kulcs csak sikeres beváltás vagy végleges elutasítás után kerül le az URL-ből,
+        // így szerverhiba után az oldal újratöltése ugyanazzal a linkkel újrapróbál.
+        const dropKey = () => history.replaceState(null, '', location.pathname + location.search);
+        const offline = 'A szerver most nem érhető el. Töltsd újra az oldalt később.';
+        let r;
         try {
-          const r = await usersFn('redeem', { key });
-          const { data, error } = await sb.auth.verifyOtp({ token_hash: r.token_hash, type: 'email' });
-          if (error || !data.session) throw error || new Error('');
-          await enter(data.session);
-          toast(`Üdv, ${r.name}!`);
-          return;
+          r = await usersFn('redeem', { key });
         } catch (err) {
-          showAuth('invite', err && err.message ? err.message : 'Ez a link már nem érvényes. Kérj újat az admintól.');
+          if (err && (err.status === 400 || err.status === 403)) {
+            dropKey();
+            showAuth('invite', err.message || 'Ez a link már nem érvényes. Kérj újat az admintól.');
+          } else {
+            showAuth('invite', offline);
+          }
           return;
         }
+        const { data, error } = await sb.auth.verifyOtp({ token_hash: r.token_hash, type: 'email' });
+        if (error || !data.session) { showAuth('invite', offline); return; }
+        dropKey();
+        await enter(data.session);
+        toast(`Üdv, ${r.name}!`);
+        return;
       }
       const { data: { session } } = await sb.auth.getSession();
       if (session) { await enter(session); return; }
