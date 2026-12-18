@@ -678,7 +678,7 @@
 
   // Fejlesztői menü (devpanel.js): admin-only hozzáférés az adatokhoz és a nézethez.
   window.KFApp = {
-    sb, esc, toast, toLocal, normMan, phase, stageText: c => stageText(c),
+    sb, esc, toast, toLocal, usersFn: (action, body) => usersFn(action, body), normMan, phase, stageText: c => stageText(c),
     me: () => ME,
     data: () => S.data,
     raw: () => ({ MSGS, MAN, ARR, STO, SYNC, PRIO, GL, GLST }),
@@ -843,7 +843,7 @@
   // A konténer a betöltés ütemében telik meg, utána a daru kiemeli, a redőnykapu felgördül.
   async function bootExit(apply, mode) {
     const b = $('#boot');
-    if (booted || !b) { apply(); return; }
+    if (booted || !b) { apply(); $('#app').classList.remove('boot-wait'); return; }
     booted = true;
     try { sessionStorage.setItem('kf-boot', '1'); } catch (_) { /* privát mód */ }
     const fast = RM.matches || document.hidden;
@@ -875,7 +875,12 @@
       $('#app').hidden = mode !== 'app';
       $('#invite').hidden = mode !== 'invite';
       $('#denied').hidden = mode !== 'denied';
-      if (mode === 'invite' && info) $('#invite-text').textContent = info;
+      $('#join').hidden = mode !== 'join';
+      if (mode === 'join') $('#join-name').focus();
+      if (mode === 'invite' && info) {
+        $('#invite-text').textContent = info;
+        if (info.startsWith('A szerver')) $('#invite h1').textContent = 'Nincs kapcsolat';
+      }
       if (mode === 'denied') $('#denied-text').textContent = 'Ez a hozzáférés megszűnt. Kérj új meghívó linket az admintól.';
     }, mode);
   }
@@ -884,10 +889,18 @@
     bootProgress(0.2);
     const email = (session.user.email || '').toLowerCase();
     const { data, error } = await sb.from('members').select('email, role, name').eq('email', email).maybeSingle();
-    if (error || !data) { showAuth('denied', email); return; }
+    if (!error && !data) {
+      // Megszűnt tagság: a régi munkamenet törlődik, céges helyszínen új belépés indulhat.
+      dropDevice();
+      await sb.auth.signOut({ scope: 'local' });
+      showAuth(await atSite() ? 'join' : 'denied');
+      return;
+    }
+    if (error) { showAuth('invite', 'A szerver most nem érhető el. Töltsd újra az oldalt később.'); return; }
     ME = { ...data, uid: session.user.id };
     bootRole(ME.role);
     document.body.classList.toggle('role-worker', isWorker());
+    keepDevice();
     sb.rpc('touch_me').then(() => {}, () => {});
     setInterval(() => sb.rpc('touch_me').then(() => {}, () => {}), 5 * 60000);
     // Az alkalmazás már a nyitó réteg alatt kirajzolódik (az első elrendezés és szövegformázás itt fut le),
@@ -911,6 +924,43 @@
     window.KF.reload();
     if (window.KFTour) window.KFTour.auto(ME, tourSheet);
   }
+
+  // ---------- az eszköz saját kulcsa ----------
+  // Ha a böngésző munkamenete elvész (pl. szerverleállás után), ezzel magától visszalép, a céges hálózaton kívül is.
+  const DEV_KEY = 'kf-dev';
+  const deviceKey = () => { try { return localStorage.getItem(DEV_KEY) || ''; } catch (_) { return ''; } };
+  const dropDevice = () => { try { localStorage.removeItem(DEV_KEY); } catch (_) { /* privát mód */ } };
+  async function keepDevice() {
+    if (isExe()) return;
+    try {
+      const { key } = await usersFn('device', { key: deviceKey() });
+      if (key) localStorage.setItem(DEV_KEY, key);
+    } catch (_) { /* a következő megnyitáskor újra */ }
+  }
+  // null: a szerver nem érhető el
+  async function atSite() {
+    try { return !!(await usersFn('where')).site; } catch (_) { return null; }
+  }
+  async function enterToken(hash) {
+    const { data, error } = await sb.auth.verifyOtp({ token_hash: hash, type: 'email' });
+    if (error || !data.session) throw error || new Error('Nincs munkamenet');
+    await enter(data.session);
+  }
+
+  $('#join').addEventListener('submit', async e => {
+    e.preventDefault();
+    const go = $('#join-go');
+    if (go.disabled) return;
+    go.disabled = true;
+    $('#join-err').textContent = '';
+    try {
+      const r = await usersFn('join', { name: $('#join-name').value });
+      await enterToken(r.token_hash);
+    } catch (err) {
+      $('#join-err').textContent = err && err.status && err.status !== 402 ? err.message : 'A szerver most nem érhető el. Próbáld újra később.';
+    }
+    go.disabled = false;
+  });
 
   async function bootAuth() {
     bootProgress(0.08);
@@ -942,6 +992,18 @@
       }
       const { data: { session } } = await sb.auth.getSession();
       if (session) { await enter(session); return; }
+      const dev = deviceKey();
+      if (dev) {
+        let r = null;
+        try { r = await usersFn('resume', { key: dev }); }
+        catch (err) {
+          // Csak végleges elutasításkor vész el a kulcs; szerverhiba után az újratöltés újrapróbálja.
+          if (!err || err.status !== 403) { showAuth('invite', 'A szerver most nem érhető el. Töltsd újra az oldalt később.'); return; }
+          dropDevice();
+        }
+        if (r) { await enterToken(r.token_hash); return; }
+      }
+      const site = atSite();
       if (await waitExe(2500)) {
         const r = await exe().auto_login();
         if (r && r.token_hash) {
@@ -949,7 +1011,9 @@
           if (!error && data.session) { await enter(data.session); return; }
         }
       }
-      showAuth('invite');
+      const here = await site;
+      if (here === null) showAuth('invite', 'A szerver most nem érhető el. Töltsd újra az oldalt később.');
+      else showAuth(here ? 'join' : 'invite');
     } catch (e) {
       console.error(e);
       showAuth('invite', 'A szerver nem érhető el. Ellenőrizd az internetkapcsolatot.');
@@ -4473,7 +4537,7 @@
   let peopleFilter = 'all';
   // pending: még nem nyitotta meg a linkjét; online: az elmúlt ~10 percben aktív (a lap 5 percenként jelez).
   const peopleState = u => {
-    if (!(u.first_login || u.link_used_at || u.last_seen)) return 'pending';
+    if (!(u.first_login || u.link_used_at || u.last_seen || /^site:/.test(u.added_by || ''))) return 'pending';
     if (u.last_seen && Date.now() - new Date(u.last_seen) < 11 * 60000) return 'online';
     return 'in';
   };
@@ -4541,7 +4605,7 @@
       const first = u.first_login || u.link_used_at;
       const status = st === 'pending'
         ? `Meghívó elküldve${u.link_at ? ` · ${esc(ago(u.link_at))}` : ''}`
-        : st === 'online' ? 'Most aktív' : `Aktív ${esc(ago(u.last_seen || first))}`;
+        : st === 'online' ? 'Most aktív' : `Aktív ${esc(ago(u.last_seen || first || u.added_at))}`;
       const unusedNew = st !== 'pending' && u.link_at && !u.link_used_at && u.links > 1;
       const n = i++;
       const roleCtl = locked
@@ -4558,7 +4622,7 @@
         </div>
         <div class="p-rolecell">${roleCtl}</div>
         <dl class="p-facts">
-          <div><dt>Meghívta</dt><dd class="sans">${u.added_by && MEMBERS[u.added_by] ? esc(MEMBERS[u.added_by]) : '—'}<small>${u.added_at ? esc(stamp(toLocal(u.added_at))) : ''}</small></dd></div>
+          <div><dt>Meghívta</dt><dd class="sans">${/^site:/.test(u.added_by || '') ? esc(u.added_by.slice(5)) : u.added_by && MEMBERS[u.added_by] ? esc(MEMBERS[u.added_by]) : '—'}<small>${u.added_at ? esc(stamp(toLocal(u.added_at))) : ''}</small></dd></div>
           <div><dt>Első belépés</dt><dd>${first ? esc(stamp(toLocal(first))) : st === 'pending' ? '<span class="dim">—</span>' : '<span class="dim">korábban</span>'}</dd></div>
           <div><dt>Utoljára</dt><dd>${u.last_seen ? esc(stamp(toLocal(u.last_seen))) : '<span class="dim">—</span>'}</dd></div>
           <div><dt>Módosított</dt><dd>${edits[u.email] || 0}<small>konténer</small></dd></div>
@@ -4795,7 +4859,14 @@
       case 'dev': $('#settings').close(); if (window.KFDev) window.KFDev.open(); break;
       case 'people-close': $('#people').close(); break;
       case 'people-filter': peopleFilter = el.dataset.f; renderPeople(); break;
-      case 'logout': await sb.auth.signOut(); location.reload(); break;
+      case 'logout': {
+        const key = deviceKey();
+        dropDevice();
+        if (key) { try { await usersFn('forget', { key }); } catch (_) { /* a kulcs 60 nap után magától lejár */ } }
+        await sb.auth.signOut();
+        location.reload();
+        break;
+      }
       case 'resync':
         $('#settings').close();
         if (await startCloudSync('full')) toast('A levelek újraolvasása elindult');

@@ -12,10 +12,10 @@
 <link rel="preload" href="fonts/barlow-latin-600.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/barlow-condensed-latin-700.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/red-hat-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="styles.css?v=20261210090503">
-<link rel="stylesheet" href="tour.css?v=20261210090503">
-<link rel="stylesheet" href="devpanel.css?v=20261210090503">
-<script src="boot-role.js?v=20261210090503"></script>
+<link rel="stylesheet" href="styles.css?v=20261218221015">
+<link rel="stylesheet" href="tour.css?v=20261218221015">
+<link rel="stylesheet" href="devpanel.css?v=20261218221015">
+<script src="boot-role.js?v=20261218221015"></script>
 </head>
 <body>
 <svg class="kf-defs" width="0" height="0" aria-hidden="true" focusable="false"><defs>
@@ -86,6 +86,14 @@
       <h1>Meghívó szükséges</h1>
       <p class="auth-text" id="invite-text">Ezt az oldalt személyes meghívó linkkel lehet megnyitni. Kérj linket az admintól.</p>
     </div>
+
+    <form id="join" class="auth-form" hidden>
+      <h1>Belépés</h1>
+      <label for="join-name">Teljes név</label>
+      <input id="join-name" type="text" autocomplete="name" maxlength="80" required>
+      <p class="auth-err" id="join-err" role="alert"></p>
+      <button type="submit" class="auth-btn" id="join-go">Belépés</button>
+    </form>
 
     <div id="denied" class="auth-form" hidden>
       <h1>Nincs hozzáférés</h1>
@@ -239,11 +247,11 @@
   </div>
 </dialog>
 
-<script src="vendor/supabase.min.js?v=20261210090503"></script>
-<script src="config.js?v=20261210090503"></script>
-<script src="derive.js?v=20261210090503"></script>
-<script src="tour.js?v=20261210090503"></script>
-<script src="app.js?v=20261210090503"></script>
-<script src="devpanel.js?v=20261210090503"></script>
+<script src="vendor/supabase.min.js?v=20261218221015"></script>
+<script src="config.js?v=20261218221015"></script>
+<script src="derive.js?v=20261218221015"></script>
+<script src="tour.js?v=20261218221015"></script>
+<script src="app.js?v=20261218221015"></script>
+<script src="devpanel.js?v=20261218221015"></script>
 </body>
 </html>

@@ -262,7 +262,7 @@
   function renderMain() {
     const m = $('#dv-main'), t = S.tab;
     m.setAttribute('aria-labelledby', `dv-t-${t}`);
-    if (t === 'sys') { m.innerHTML = '<div class="dv-page"><div id="dv-sys"></div><h2 class="dv-ph">Beállítások</h2><div id="dv-set"></div></div>'; renderSys(); renderSet(); loadSys(); loadSet(); return; }
+    if (t === 'sys') { m.innerHTML = '<div class="dv-page"><div id="dv-sys"></div><h2 class="dv-ph">Céges helyszínek</h2><div id="dv-sites"></div><h2 class="dv-ph">Beállítások</h2><div id="dv-set"></div></div>'; renderSys(); renderSites(); renderSet(); loadSys(); loadSites(); loadSet(); return; }
     m.innerHTML = `<div class="dv-split"><div class="dv-lp"><div class="dv-tb">${toolbar(t)}</div><div class="dv-lw" id="dv-list"></div></div><aside class="dv-ed" id="dv-ed" aria-label="Szerkesztő"></aside></div>`;
     renderList(); renderEditor();
     if (t !== 'cont') load(t).then(() => { if (S.tab === t) renderList(); });
@@ -969,6 +969,37 @@
       <section class="dv-card wide"><h3>Adatok</h3><dl class="dv-kv">${N.map((l, i) => `<dt>${l}</dt><dd class="mono">${s.n[i] ?? '—'}</dd>`).join('')}</dl>
         <div class="dv-cf"><button type="button" class="btn-ghost sm" data-dv="reloadall">Teljes újratöltés</button><button type="button" class="btn-primary sm" data-dv="export">Export JSON</button></div></section></div>`;
   }
+  // ---------- céges helyszínek: innen meghívó nélkül lehet belépni ----------
+  async function loadSites() {
+    try { S.sites = await K.usersFn('sites'); } catch (e) { S.sites = { err: String(e.message || e) }; }
+    if (S.tab === 'sys') renderSites();
+  }
+  function renderSites() {
+    const pg = $('#dv-sites'); if (!pg) return;
+    const s = S.sites;
+    if (!s) { pg.innerHTML = empty('Betöltés…'); return; }
+    if (s.err) { pg.innerHTML = empty(`Betöltési hiba: ${esc(s.err)}`); return; }
+    const here = s.sites.find(x => x.ip === s.ip);
+    const rows = s.sites.map(x => `<tr><td>${esc(x.name)}${x.ip === s.ip ? ' <span class="dv-faint">(itt vagy)</span>' : ''}</td><td class="mono">${esc(x.ip)}</td><td class="mono">${esc(dm(x.added_at))}</td><td class="act">${askBtn('Törlés', 'delsite', x.ip, { cls: 'dv-danger sm' })}</td></tr>`).join('');
+    const opts = [...(here || !s.ip ? [] : [['', 'Ez a hálózat']]), ...s.others.map(o => [o.email, `${o.name}, ${dm(o.seen)}`])];
+    pg.innerHTML = `<div class="dv-cards">
+      <section class="dv-card wide"><h3>Felvett helyszínek <small class="dv-faint">${s.sites.length} db</small></h3>
+        ${rows ? `<div class="dv-tw"><table class="dv-t flat"><thead><tr><th>Helyszín</th><th>Cím</th><th>Felvéve</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="dv-faint">Üres</div>'}</section>
+      <section class="dv-card wide"><h3>Helyszín felvétele</h3>
+        ${opts.length ? `<label class="dv-f"><span>Hálózat</span><select class="dv-in" id="dv-site-from">${opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('')}</select></label>
+        <label class="dv-f"><span>Helyszín neve</span><input class="dv-in" id="dv-site-name" maxlength="60" autocomplete="off"></label>
+        <div class="dv-cf"><span class="dv-faint">Csak céges wifi vehető fel, otthoni és mobilnet nem.</span><button type="button" class="btn-primary sm" data-dv="addsite">Felvétel</button></div>` : '<div class="dv-faint">Ez a hálózat már fel van véve.</div>'}</section></div>`;
+  }
+  async function addSite() {
+    const name = $('#dv-site-name').value.trim();
+    if (!name) { $('#dv-site-name').focus(); return bad('Add meg a helyszín nevét'); }
+    try { await K.usersFn('site-add', { name, email: $('#dv-site-from').value }); say('Helyszín felvéve'); await loadSites(); }
+    catch (e) { bad(e.message); }
+  }
+  async function delSite(ip) {
+    try { await K.usersFn('site-remove', { ip }); say('Helyszín törölve'); await loadSites(); }
+    catch (e) { bad(e.message); }
+  }
   async function sysPatch(patch) {
     const before = await getRow('sync_status', 1);
     if (!before) return bad('Nincs szinkron sor');
@@ -1078,7 +1109,7 @@
       S.autoFor = null;
       const t = S.tab;
       if (['msg', 'arr', 'sto', 'log'].includes(t)) await load(t, true);
-      if (t === 'sys') { await loadSys(); await loadSet(); }
+      if (t === 'sys') { await loadSys(); await loadSites(); await loadSet(); }
       counts();
       const d = S.draft;
       if (d && !isDirty() && !d.isNew) {
@@ -1153,6 +1184,7 @@
     delmsg: id => delRow('messages', 'msg', id),
     delarr: id => delRow('arrivals', 'arr', id),
     delsto: id => delRow('storage_events', 'sto', id),
+    delsite: ip => delSite(ip),
     delramp: async ramp => {
       const row = S.sys.glr.find(r => String(r.ramp) === String(ramp));
       const r = await write('glabs_ramps', ramp, 'delete', row || null, null);
@@ -1227,6 +1259,7 @@
     copymsg: () => { const d = S.draft; go(() => { hideGuard(); S.draft = newMsg(d); renderList(); renderEditor(); }); },
     step: t => { const s = S.set; const n = Math.min(99, Math.max(1, (Number(s.ramp) || 0) + Number(t.dataset.n))); s.ramp = String(n); $('#dv-ramp').value = n; AFTER.setd(); },
     saveramp: () => saveRamp(), saveprio: () => savePrio(),
+    addsite: async t => { t.disabled = true; await addSite(); if (t.isConnected) t.disabled = false; },
     syncerr: () => sysPatch({ error: null }),
     syncnow: () => sysPatch({ last_ok: new Date().toISOString() }),
     reloadall: async t => { t.disabled = true; await K.reload(); S.autoFor = null; await loadSys(); counts(); t.disabled = false; say('Újratöltve'); },
