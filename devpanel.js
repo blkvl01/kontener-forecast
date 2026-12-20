@@ -952,7 +952,7 @@
     if (s.err) { pg.innerHTML = empty(`Betöltési hiba: ${esc(s.err)}`); return; }
     const sy = s.sync || {}, gl = s.gl || {};
     const syOk = sy.last_ok && !sy.error && (Date.now() - new Date(sy.last_ok)) < (Number(sy.interval_min) || 5) * 150000;
-    const glOk = gl.last_ok && (Date.now() - new Date(gl.last_ok)) < 180000;
+    const glOk = gl.last_ok && (Date.now() - new Date(gl.last_ok)) < 300000;
     const kv = (k, v) => `<dt>${k}</dt><dd class="mono">${v}</dd>`;
     const ts = t => (t ? `${esc(full(t))} <span class="dv-faint">(${ago(t)})</span>` : '—');
     const N = ['Pre-alert levelek', 'Kézi adatsorok', 'Nyitás levelek', 'Betárolások'];

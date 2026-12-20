@@ -96,10 +96,10 @@
   const ROLE_L = { admin: 'Admin', editor: 'Szerkesztő', worker: 'Dolgozó' };
   const isWorker = () => !!(ME && ME.role === 'worker');
   let SYNC = null;
-  // Glabs: melyik rámpán melyik kamion áll (glabs_ramps, a glabs-ramps függvény tölti 30 mp-enként).
-  // A kulcs a Glabs teljes rámpaneve ("Ramp 16", "A1"). 3 percnél régebbi sikeres lekérés után az adat halvány.
+  // Glabs: melyik rámpán melyik kamion áll (glabs_ramps, a glabs-ramps függvény tölti 2 percenként).
+  // A kulcs a Glabs teljes rámpaneve ("Ramp 16", "A1"). 5 percnél régebbi sikeres lekérés után az adat halvány.
   let GL = {}, GLST = null, GL_WAS = false;
-  const GL_STALE = 3 * 60000;
+  const GL_STALE = 5 * 60000;
   // Irány a Glabs rakodási szabályából. Az ajtó felül van: befelé felfelé, kifelé lefelé mutat a nyíl.
   const GL_DIR = { in: ['Befelé', 'M12 19V5M6 11l6-6 6 6'], out: ['Kifelé', 'M12 5v14M6 13l6 6 6-6'], inout: ['Be és ki', 'M8 19V5M4 9l4-4 4 4M16 5v14M12 15l4 4 4-4'] };
   const glDir = t => GL_DIR[t.dir] || null;
@@ -625,7 +625,7 @@
       .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings' }, p => {
         if (p.new) { PRIO = p.new.priority || []; scheduleRender(); }
       })
-      // A függvény 30 mp-enként frissíti a seen_at / last_try mezőket; újrarajzolás csak valódi változásnál.
+      // A függvény a seen_at mezőt óránként frissíti; újrarajzolás csak valódi változásnál.
       .on('postgres_changes', { event: '*', schema: 'public', table: 'glabs_ramps' }, p => {
         const key = (p.new && p.new.ramp) || (p.old && p.old.ramp);
         if (!key) return;
@@ -665,7 +665,7 @@
     if (needFull && !full) refreshData();
   }
   setInterval(() => { if (!document.hidden && Date.now() - lastRefresh > 4.5 * 60000) refreshData(); }, 60000);
-  // A Glabs lekérés állapota nincs a Realtime-on (30 mp-enként íródik, ez a keretet enné): percenként lekérjük.
+  // A Glabs lekérés állapota nincs a Realtime-on (minden körben íródik, ez a keretet enné): percenként lekérjük.
   // Frissből elavultba (és vissza) váltáskor rajzolódik újra.
   async function glCheck() {
     if (!S.data || document.hidden) return;
