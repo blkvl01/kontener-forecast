@@ -3425,6 +3425,13 @@
       if (h > 23 || mi > 59) continue;
       out.push({ container: m[1].replace(/\s/g, ''), time: `${pad(h)}:${pad(mi)}` });
     }
+    // „SEKU4339790 ETA 9:00”: soronként konténer + ETA, „//” nélkül
+    const line = /(?:^|[^A-Z0-9])([A-Z]{4}\s?\d{7})[\s:,;|\-–]*ETA\s*[:\-]?\s*(\d{1,2})\s*[:.]\s*(\d{2})(?!\d)/g;
+    while ((m = line.exec((text || '').toUpperCase().replace(/：/g, ':')))) {
+      const container = m[1].replace(/\s/g, '');
+      if (+m[2] > 23 || +m[3] > 59 || out.some((e) => e.container === container)) continue;
+      out.push({ container, time: `${pad(+m[2])}:${m[3]}` });
+    }
     return out;
   }
 
