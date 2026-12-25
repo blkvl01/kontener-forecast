@@ -5137,13 +5137,14 @@
   }
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || !S.data) return;
-    pullSync();
+    minuteTick();
     if (Date.now() - lastRefresh > 60000) refreshData();
   });
 
+  // Háttérben lévő lapon nem fut: visszatéréskor a visibilitychange hívja.
   let tickDefer = 0;
-  setInterval(() => {
-    if (!S.data) return;
+  function minuteTick() {
+    if (!S.data || document.hidden) return;
     window.KF.reload();
     pullSync();
     if (editing() || S.drawer) return;
@@ -5163,7 +5164,8 @@
       tickDefer = 0;
       render();
     } else renderSync();
-  }, 60000);
+  }
+  setInterval(minuteTick, 60000);
 
   sb.auth.onAuthStateChange(ev => {
     if (ev === 'SIGNED_OUT' && ME) location.reload();
